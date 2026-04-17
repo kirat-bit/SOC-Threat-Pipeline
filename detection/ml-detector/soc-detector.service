@@ -1,0 +1,14 @@
+[Unit]
+Description=SOC Python Anomaly Detector
+After=elasticsearch.service
+
+[Service]
+User=root
+# This is where your detector.py lives
+WorkingDirectory=/root/ml-detector
+# This is the path you got from 'which python3'
+ExecStart=/root/sigma-tools/venv/bin/python3 /root/ml-detector/detector.py
+Restart=always
+
+[Install]
+WantedBy=multi-user.target
