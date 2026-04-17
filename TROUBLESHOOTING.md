@@ -1,190 +1,153 @@
-# Troubleshooting & build log
+# Troubleshooting Notes
 
-This document is a real-time engineering log of every significant error, root cause, and resolution encountered during the build. It exists because understanding *why* something broke — not just that it broke — is the actual skill.
+This file is the "what broke, why it broke, and how we fixed it" log for this lab.
+
+It is intentionally practical. The point is not just to collect errors, but to leave behind fixes that someone else can repeat quickly.
 
 ---
 
-## Phase 1 — Sigma rules & data parsing
+## Phase 1: Sigma and Data Parsing
 
-### Problem: Sigma query in Kibana returns zero results
+### Issue: Sigma query showed zero hits in Kibana
 
-**Symptom**
+**What happened**
 
-Pasted the converted Sigma Elasticsearch query into Kibana Discover. No results returned despite Filebeat running and logs appearing to ship.
+The Sigma query looked correct, Filebeat looked healthy, and logs were coming in, but Kibana returned nothing.
 
-**Error in Kibana logs**
+**Error observed**
 
-```
+```text
 field [zeek] not present as part of index template mapping
 ```
 
-**Root cause**
+**Why it happened**
 
-Filebeat was successfully sending log events to Elasticsearch, but Elasticsearch had no index template telling it how to parse the fields. Without a template, every log event is stored as an unstructured text blob — the individual fields like `zeek.conn.proto` or `source.ip` don't exist as searchable, typed fields. Kibana queries targeting those fields find nothing.
+Elasticsearch had no Filebeat index template loaded yet. Without mappings, fields like `zeek.conn.proto` and `source.ip` were not indexed as proper searchable fields.
 
-**Resolution**
+**Fix applied**
 
-1. Stopped Filebeat: `sudo systemctl stop filebeat`
-2. Forced the index management templates into Elasticsearch:
-   ```bash
-   sudo filebeat setup --index-management \
-     -E output.elasticsearch.hosts=["localhost:9200"]
-   ```
-3. Restarted Filebeat: `sudo systemctl start filebeat`
-4. Waited ~2 minutes for the new template to apply to incoming events
-5. Re-ran the Sigma query — fields were now present and results appeared
+1. Stop Filebeat:
 
-**Lesson**
+```bash
+sudo systemctl stop filebeat
+```
 
-`filebeat setup` must always be run before the first `systemctl start filebeat`. It is not part of the standard install flow and is easy to miss. The setup step is idempotent — safe to re-run at any time without side effects.
+2. Load templates:
+
+```bash
+sudo filebeat setup --index-management -E output.elasticsearch.hosts=["localhost:9200"]
+```
+
+3. Start Filebeat again:
+
+```bash
+sudo systemctl start filebeat
+```
+
+4. Wait a couple of minutes for new indexed events.
+
+5. Re-run Sigma query in Kibana.
+
+**Takeaway**
+
+Run Filebeat setup before first ingest. It is safe to re-run and saves a lot of confusion later.
 
 ---
 
-## Phase 2 — Python anomaly detector (Isolation Forest)
+## Phase 2: Python ML Detector (Isolation Forest)
 
-### Problem 1: Elasticsearch Python client version conflict
+### Issue 1: Elasticsearch client/server version mismatch
 
-**Symptom**
+**What happened**
 
-Running `python3 detector.py` immediately crashed with:
+Running the detector failed immediately with:
 
-```
+```text
 BadRequestError(400, 'strict_dynamic_mapping_exception',
 'Accept version must be either version 8 or 7, but found 9.')
 ```
 
-**Root cause**
+**Why it happened**
 
-`pip install elasticsearch` pulled the latest release, which at the time of install was v9. The lab ELK stack is v8. The v9 Python client sends an `Accept` header declaring version 9 compatibility, which Elasticsearch 8 rejects with a 400 error.
+The Python client installed as version 9 while the Elasticsearch server was version 8.
 
-**Resolution**
-
-Pinned the client to the v8 series:
+**Fix applied**
 
 ```bash
 pip install "elasticsearch>=8,<9"
 ```
 
-Updated `requirements.txt`:
+Also pinned this in dependencies to prevent future drift.
 
-```
-elasticsearch>=8,<9
-pandas
-scikit-learn
-schedule
-requests
-```
+**Takeaway**
 
-**Lesson**
+Always pin major versions when a backend service version is fixed.
 
-Always pin major versions of clients when the server version is fixed. The Elasticsearch Python client has breaking API changes between major versions. This applies equally to any client library paired with a versioned server (e.g., `opensearch-py`, `pymongo`, `redis-py`).
+### Issue 2: Detector crashed on missing DataFrame columns
 
----
+**What happened**
 
-### Problem 2: ML model crashes on missing DataFrame columns
+The model failed with:
 
-**Symptom**
-
-`detector.py` ran without error but crashed silently inside the anomaly detection function:
-
-```
-None of [Index(['network.bytes', 'event.duration', 'destination.port'],
-dtype='str')] are in the [columns]
+```text
+None of [Index(['network.bytes', 'event.duration', 'destination.port'], dtype='str')] are in the [columns]
 ```
 
-**Root cause**
+**Why it happened**
 
-Two separate causes combined:
+- Some windows had little or no data.
+- Field names varied based on source/module mapping.
+- Pandas raises `KeyError` when selecting columns that do not exist.
 
-1. The 10-minute query window returned either zero logs (the lab was idle) or logs where the ECS field names differed from what was expected. Zeek logs mapped `zeek.session_id` rather than `event.duration` depending on the Filebeat module version.
-2. `pandas` raises a `KeyError` rather than returning an empty DataFrame when you try to select columns that don't exist.
+**Fix applied**
 
-**Resolution**
+- Added defensive field mapping inside `fetch_conn_data()`.
+- Added defaults when expected fields are missing.
+- Added early exit in `detect_anomalies()` when data is empty or too small.
 
-Rewrote `fetch_conn_data()` to be defensive about field presence:
+**Takeaway**
 
-```python
-def fetch_conn_data():
-    res = es.search(index="filebeat-*", body=query)
-    hits = [h["_source"] for h in res["hits"]["hits"]]
-    if not hits:
-        return pd.DataFrame()
+Treat SIEM field presence as dynamic, not guaranteed.
 
-    df = pd.DataFrame(hits)
+### Issue 3: Slack alert text caused parsing/encoding trouble
 
-    # Map whatever fields arrived to the names the model expects
-    field_map = {
-        "network.bytes": ["network.bytes", "zeek.conn.orig_bytes"],
-        "event.duration": ["event.duration", "zeek.conn.duration"],
-        "destination.port": ["destination.port", "zeek.conn.id.resp_p"]
-    }
-    for target, candidates in field_map.items():
-        for candidate in candidates:
-            if candidate in df.columns:
-                df[target] = df[candidate]
-                break
-        if target not in df.columns:
-            df[target] = 0   # fill missing with 0 rather than crashing
+**What happened**
 
-    return df
-```
+A copied payload snippet with a Unicode arrow character caused script parsing issues in one environment.
 
-Also added an early return guard in `detect_anomalies()`:
+**Why it happened**
 
-```python
-def detect_anomalies(df):
-    if df.empty or len(df) < 50:
-        print("Insufficient data for anomaly detection, skipping.")
-        return []
-```
+Mixed editor/terminal encoding handling made that character unreliable.
 
-**Lesson**
+**Fix applied**
 
-Never assume field presence when querying a SIEM. Log field names vary between Filebeat module versions, ECS versions, and log source types. Defensive field mapping is standard practice — this is why SIEM engineers maintain a field normalisation layer (what Elastic calls ECS, what Splunk calls CIM).
-
----
-
-### Problem 3: Slack alert payload causing terminal parse errors
-
-**Symptom**
-
-Copy-pasting the Slack payload block from documentation into the Linux terminal caused a syntax error at the arrow character `→`.
-
-**Root cause**
-
-The `→` character (Unicode U+2192) is not valid in Python string literals when the file was saved with an encoding mismatch, and caused a `SyntaxError` when the script was parsed by the interpreter.
-
-**Resolution**
-
-Removed the unicode arrow from all string literals. Rewrote the Slack message builder to use plain ASCII:
+Switched message formatting to plain ASCII only, for example:
 
 ```python
 msg += f"  src: {a.get('source.ip','?')} -> port {a.get('destination.port','?')}\n"
 ```
 
-Also ensured `detector.py` was saved as UTF-8 (the default in most editors, but worth confirming): `file detector.py` should return `Python script, UTF-8 Unicode text`.
+**Takeaway**
+
+For automation scripts, ASCII-safe output is the least surprising path.
 
 ---
 
-## Phase 3 — systemd daemon configuration
+## Phase 3: systemd Service Setup
 
-### Problem 1: Service fails with "working directory not found"
+### Issue 1: "Working directory not found"
 
-**Symptom**
+**What happened**
 
-`sudo systemctl start soc-detector` failed immediately. `journalctl -u soc-detector` showed:
+`soc-detector` failed on startup, and journal logs showed the working directory did not exist.
 
-```
-Changing to the requested working directory failed: No such file or directory
-```
+**Why it happened**
 
-**Root cause**
+The service file still used placeholder paths that did not match the deployed host paths.
 
-The `.service` file had been written with placeholder paths (`/home/j/ml-detector`) that did not match the actual directory structure on the machine (`/root/ml-detector`).
+**Fix applied**
 
-**Resolution**
-
-Corrected the service file:
+Updated unit file paths, for example:
 
 ```ini
 [Service]
@@ -192,97 +155,60 @@ WorkingDirectory=/root/ml-detector
 ExecStart=/root/sigma-tools/venv/bin/python3 /root/ml-detector/detector.py
 ```
 
-Found the correct Python path using:
+**Takeaway**
+
+Validate every service path before enabling:
 
 ```bash
+ls -la /root/ml-detector
 which python3
-# Or if using a venv:
-source /root/sigma-tools/venv/bin/activate && which python3
 ```
 
-**Lesson**
+### Issue 2: `status=203/EXEC` and restart loop
 
-When writing `.service` files, always verify every path exists with `ls -la` before enabling. Systemd errors on missing paths are intentionally specific — read them literally.
+**What happened**
 
----
+Service kept failing fast and hit systemd restart limits.
 
-### Problem 2: Service fails with `status=203/EXEC`, rapid restart loop
+**Why it happened**
 
-**Symptom**
+- Script was not executable.
+- No restart delay configured.
 
-After fixing the path, the service still failed:
-
-```
-soc-detector.service: Start request repeated too quickly.
-Main process exited, code=exited, status=203/EXEC
-```
-
-**Root cause**
-
-Two combined issues:
-1. `detector.py` lacked Linux execute permissions (`-rw-r--r--` instead of `-rwxr-xr-x`), preventing systemd from executing it directly
-2. The service had no `RestartSec` delay, causing systemd to hit its restart rate limit and give up
-
-**Resolution**
+**Fix applied**
 
 ```bash
 chmod +x /root/ml-detector/detector.py
 ```
 
-Added restart throttling to the service file:
+Added:
 
 ```ini
-[Service]
 Restart=on-failure
 RestartSec=10
 ```
 
-Full working service file:
+**Takeaway**
 
-```ini
-[Unit]
-Description=SOC Anomaly Detector
-After=network.target elasticsearch.service
-
-[Service]
-Type=simple
-User=root
-WorkingDirectory=/root/ml-detector
-ExecStart=/root/sigma-tools/venv/bin/python3 /root/ml-detector/detector.py
-Restart=on-failure
-RestartSec=10
-StandardOutput=journal
-StandardError=journal
-
-[Install]
-WantedBy=multi-user.target
-```
-
-**Lesson**
-
-`status=203/EXEC` always means the binary is not executable or not found — not a Python error. Check permissions first: `ls -la /path/to/script.py`. `RestartSec` is not optional for any service that might fail on startup — without it, a crash loop will hit systemd's rate limit in seconds.
+`203/EXEC` usually means "path/permission problem," not a Python runtime issue.
 
 ---
 
-## Phase 4 — SOAR & pfSense auto-blocking
+## Phase 4: SOAR and pfSense Blocking
 
-### Problem: pfSense HTTP scraping approach fails silently
+### Issue: HTTP-based pfSense automation looked successful but did not block
 
-**Symptom**
+**What happened**
 
-Running `python3 block_ip.py 1.2.3.4` completed without error but the IP never appeared in the pfSense block alias table.
+`block_ip.py` exited cleanly, but target IPs never appeared in the pfSense block table.
 
-**Root cause**
+**Why it happened**
 
-The original `block_ip.py` implementation tried to log into pfSense by POST-ing to the web GUI and scraping the CSRF token from the HTML response. This approach has several failure modes:
+The first implementation relied on web form scraping and CSRF token handling, which is fragile and hard to verify. HTTP 200 also did not guarantee the action actually succeeded.
 
-- pfSense regenerates the CSRF token on every page load; the scraping logic was extracting it incorrectly
-- pfSense's web GUI returns HTTP 200 even for failed form submissions (it re-renders the form with an error message rather than returning a 4xx)
-- There was no validation that the block had actually been applied, so failures were invisible
+**Fix applied**
 
-**Resolution**
-
-Scrapped the HTTP approach entirely. Rewrote using Python `subprocess` to execute a direct SSH command against pfSense:
+Replaced GUI scraping with direct SSH and `easyrule` command execution.
 
 ```python
 import subprocess
@@ -300,42 +226,49 @@ def block_ip_pfsense(ip: str) -> bool:
     if result.returncode == 0:
         print(f"[BLOCKED] {ip}")
         return True
-    else:
-        print(f"[ERROR] Failed to block {ip}: {result.stderr}")
-        return False
+    print(f"[ERROR] Failed to block {ip}: {result.stderr}")
+    return False
 ```
 
-Pre-requisite: SSH key-based authentication configured between the SIEM and pfSense:
+Set up and test key-based auth:
 
 ```bash
-# On SIEM
 ssh-keygen -t ed25519 -f ~/.ssh/pfsense_key -N ""
 ssh-copy-id -i ~/.ssh/pfsense_key.pub admin@192.168.100.1
-# Test
 ssh -i ~/.ssh/pfsense_key admin@192.168.100.1 "easyrule block wan 1.2.3.4"
 ```
 
-**Verification**
-
-After a successful block, the IP appears in the `snort2c` alias table in pfSense under Firewall → Aliases. Confirmed via pfSense UI and via:
+Verify the block table:
 
 ```bash
 ssh -i ~/.ssh/pfsense_key admin@192.168.100.1 "pfctl -t snort2c -T show"
 ```
 
-**Lesson**
+**Takeaway**
 
-Web GUI scraping for automation is always the wrong approach when an API or CLI interface exists. `easyrule` is the documented pfSense CLI for exactly this use case. SSH-based automation is also closer to real production network automation (Ansible network modules, NAPALM, Netmiko) — which makes it more portfolio-relevant.
+If a CLI/API exists, use it. GUI scraping is a maintenance trap.
 
 ---
 
-## Summary of recurring patterns
+## Recurring Patterns Worth Remembering
 
-| Pattern | Instance in this build |
+| Pattern | Example from this lab |
 |---|---|
-| Pin library versions to server version | `elasticsearch>=8,<9` |
-| Run setup/bootstrap commands before service start | `filebeat setup --index-management` before first Filebeat start |
-| Validate paths exist before writing service files | `WorkingDirectory` in systemd unit |
-| Use CLI/API over web scraping for automation | pfSense `easyrule` over HTTP POST |
-| Defend against missing fields in data pipelines | Dynamic field mapping in `fetch_conn_data()` |
-| Add restart throttling to systemd services | `RestartSec=10` on all services |
+| Pin dependency versions | `elasticsearch>=8,<9` |
+| Run bootstrap/setup before ingest | `filebeat setup --index-management` |
+| Verify paths in service units | `WorkingDirectory` and `ExecStart` |
+| Prefer CLI/API over GUI scraping | pfSense `easyrule` over HTTP form posts |
+| Handle missing fields defensively | Fallback mapping in `fetch_conn_data()` |
+| Add restart delays in systemd | `RestartSec=10` |
+
+---
+
+## Final Note
+
+Most failures here were not "hard" failures. They were integration failures between tools that each seemed fine on their own. That is normal in SOC engineering.
+
+The reliable approach is simple:
+
+1. Observe the exact symptom.
+2. Isolate one assumption at a time.
+3. Capture the fix in writing so the next incident is faster.

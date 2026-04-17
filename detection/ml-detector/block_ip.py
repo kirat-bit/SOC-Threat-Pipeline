@@ -3,7 +3,7 @@ from elasticsearch import Elasticsearch
 
 PFSENSE_URL = "http://192.168.100.1"
 PFSENSE_USER = "admin"
-PFSENSE_PASS = "I DONT EVEN REMEMBER"
+PFSENSE_PASS = "I_DONT_EVEN_REMEMBER"
 es = Elasticsearch("http://localhost:9200")
 
 def get_recent_high_alerts():
