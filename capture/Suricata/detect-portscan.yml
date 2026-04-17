@@ -1,0 +1,13 @@
+title: Potential SYN Port Scan
+id: a1b2c3d4-0001-0001-0001-000000000002
+status: experimental
+description: Detects TCP SYN packets with no response, typical of Nmap stealth scans.
+logsource:
+    product: zeek
+    service: conn
+detection:
+    selection:
+        network.protocol: tcp
+        zeek.session_id: "S0"
+    condition: selection
+level: medium
