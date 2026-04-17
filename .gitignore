@@ -1,0 +1,33 @@
+*.env
+.env
+slack_webhook.txt
+*_key
+*_key.pub
+*.pem
+config/secrets/
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+.venv/
+venv/
+*.egg-info/
+
+# Logs and captures — too large and contain real traffic data
+*.log
+*.pcap
+*.pcapng
+logs/
+
+# ELK / Elasticsearch data
+*.ndjson.bak
+
+# OS files
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Editor
+.vscode/
+*.swp
