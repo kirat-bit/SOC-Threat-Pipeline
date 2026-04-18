@@ -198,12 +198,6 @@ for i in $(seq 1 200); do dig @192.168.100.1 test$i.example.com; done
 
 ---
 
-## Roadmap
-
-- Add more Sigma coverage (brute force, DNS beaconing, lateral movement)
-- Expand dashboard stories for analyst triage
-- Introduce cloud telemetry (for hybrid-lab scenarios)
-- Add richer response playbooks with approvals and rollback
 
 ## Who This Is For
 
